@@ -174,7 +174,7 @@ impl<R: RunEndIndexType> RunArray<R> {
         }
 
         // 2. run_ends must not contain null values.
-        if run_ends.nulls().is_some() {
+        if run_ends.null_count() != 0 {
             return Err(ArrowError::InvalidArgumentError(
                 "Found null values in run_ends array. The run_ends array should not have null values."
                     .to_string(),
@@ -1231,6 +1231,15 @@ mod tests {
 
         assert_eq!(result.values().data_type(), &DataType::Int64);
         assert_eq!(result.values().len(), 3);
+    }
+
+    #[test]
+    fn test_run_array_run_ends_with_all_valid_bitmap() {
+        let run_ends = Int32Array::new(vec![2, 3].into(), Some(NullBuffer::new_valid(2)));
+        let values = Int32Array::from(vec![7, 8]);
+
+        let array = RunArray::<Int32Type>::try_new(&run_ends, &values).unwrap();
+        assert_eq!(array.len(), 3);
     }
 
     #[test]
