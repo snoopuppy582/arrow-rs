@@ -1069,6 +1069,87 @@ fn test_cast_list_view_to_fsl() {
 }
 
 #[test]
+fn test_cast_contiguous_list_view_to_fsl_reuses_values() {
+    fn test<O: OffsetSizeTrait>() {
+        let input = GenericListViewArray::<O>::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            ScalarBuffer::from_iter([0, 1, 3, 5].map(O::usize_as)),
+            ScalarBuffer::from_iter([1, 2, 2, 1].map(O::usize_as)),
+            Arc::new(Int32Array::from(vec![99, 1, 2, 3, 4, 98])),
+            Some(NullBuffer::from(vec![true, true, false, true])),
+        )
+        .slice(1, 2);
+        let expected = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [Some([Some(1), Some(2)]), None],
+            2,
+        );
+        for safe in [true, false] {
+            let options = CastOptions {
+                safe,
+                ..Default::default()
+            };
+            let actual = cast_with_options(&input, expected.data_type(), &options).unwrap();
+            assert_eq!(actual.as_ref(), &expected as &dyn Array);
+            let values = actual
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<Int32Type>();
+            let source = input.values().as_primitive::<Int32Type>();
+            assert_eq!(
+                values.values().as_ptr(),
+                source.values().slice(1, 4).as_ptr()
+            );
+        }
+    }
+    test::<i32>();
+    test::<i64>();
+}
+
+#[test]
+fn test_cast_reordered_list_view_to_fsl() {
+    fn test<O: OffsetSizeTrait>() {
+        let input = GenericListViewArray::<O>::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            ScalarBuffer::from_iter([4, 0, 4].map(O::usize_as)),
+            ScalarBuffer::from_iter([2, 2, 2].map(O::usize_as)),
+            Arc::new(Int32Array::from_iter_values(1..=6)),
+            None,
+        );
+        let expected = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [[5, 6], [1, 2], [5, 6]].map(|row| Some(row.map(Some))),
+            2,
+        );
+        let actual = cast(&input, expected.data_type()).unwrap();
+        assert_eq!(actual.as_ref(), &expected as &dyn Array);
+    }
+    test::<i32>();
+    test::<i64>();
+}
+
+#[test]
+fn test_cast_empty_list_view_to_fsl() {
+    fn test<O: OffsetSizeTrait>() {
+        let field = Arc::new(Field::new_list_field(DataType::Int32, true));
+        let input = GenericListViewArray::<O>::new(
+            field.clone(),
+            ScalarBuffer::from_iter([2, 2].map(O::usize_as)),
+            ScalarBuffer::from_iter([0, 0].map(O::usize_as)),
+            Arc::new(Int32Array::from(vec![1, 2])),
+            None,
+        );
+        let target = DataType::FixedSizeList(field, 0);
+        for array in [input.clone(), input.slice(1, 0)] {
+            let actual = cast(&array, &target).unwrap();
+            assert_eq!(actual.len(), array.len());
+            assert_eq!(actual.data_type(), &target);
+            assert!(actual.as_fixed_size_list().values().is_empty());
+        }
+    }
+    test::<i32>();
+    test::<i64>();
+}
+
+#[test]
 fn test_cast_list_to_fsl_safety() {
     let values = vec![
         Some(vec![Some(1), Some(2), Some(3)]),

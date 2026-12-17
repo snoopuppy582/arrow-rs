@@ -229,8 +229,6 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
         null_builder.append_n_non_nulls(array.len());
     }
 
-    let nullable = cast_options.safe || array.null_count() != 0;
-    let values = array.values().to_data();
     let size_usize = usize::try_from(size).map_err(|_| {
         ArrowError::CastError(format!(
             "Cannot cast to FixedSizeList({size}): size must be non-negative"
@@ -240,32 +238,53 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
         .len()
         .checked_mul(size_usize)
         .ok_or_else(|| ArrowError::MemoryError("fixed-size list capacity overflow".into()))?;
-    let mut mutable = MutableArrayData::try_new(vec![&values], nullable, cap)?;
-
-    for idx in 0..array.len() {
-        let offset = array.value_offset(idx).as_usize();
-        let len = array.value_size(idx).as_usize();
-
-        if len != size_usize {
-            // Nulls in FixedSizeListArray take up space and so we must pad the values
-            if cast_options.safe || array.is_null(idx) {
-                mutable
-                    .try_extend_nulls(size_usize)
-                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
-                null_builder.set_bit(idx, false);
-            } else {
-                return Err(ArrowError::CastError(format!(
-                    "Cannot cast to FixedSizeList({size}): value at index {idx} has length {len}",
-                )));
+    let first_offset = array
+        .offsets()
+        .first()
+        .map_or(0, |offset| offset.as_usize());
+    let mut next_offset = first_offset;
+    let contiguous = array
+        .offsets()
+        .iter()
+        .zip(array.sizes())
+        .all(|(&offset, &len)| {
+            if offset.as_usize() != next_offset || len.as_usize() != size_usize {
+                return false;
             }
-        } else {
-            mutable
-                .try_extend(0, offset, offset + len)
-                .map_err(|e| ArrowError::CastError(e.to_string()))?;
-        }
-    }
+            next_offset += size_usize;
+            true
+        });
+    let values = if contiguous {
+        array.values().slice(first_offset, cap)
+    } else {
+        let nullable = cast_options.safe || array.null_count() != 0;
+        let values = array.values().to_data();
+        let mut mutable = MutableArrayData::try_new(vec![&values], nullable, cap)?;
 
-    let values = make_array(mutable.freeze());
+        for idx in 0..array.len() {
+            let offset = array.value_offset(idx).as_usize();
+            let len = array.value_size(idx).as_usize();
+
+            if len != size_usize {
+                // Nulls in FixedSizeListArray take up space and so we must pad the values
+                if cast_options.safe || array.is_null(idx) {
+                    mutable
+                        .try_extend_nulls(size_usize)
+                        .map_err(|e| ArrowError::CastError(e.to_string()))?;
+                    null_builder.set_bit(idx, false);
+                } else {
+                    return Err(ArrowError::CastError(format!(
+                        "Cannot cast to FixedSizeList({size}): value at index {idx} has length {len}",
+                    )));
+                }
+            } else {
+                mutable
+                    .try_extend(0, offset, offset + len)
+                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
+            }
+        }
+        make_array(mutable.freeze())
+    };
     let values = cast_with_options(values.as_ref(), field.data_type(), cast_options)?;
 
     let nulls = null_builder.build();
