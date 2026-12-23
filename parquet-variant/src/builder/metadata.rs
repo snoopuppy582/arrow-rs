@@ -20,6 +20,84 @@ fn write_offset(buf: &mut Vec<u8>, value: usize, nbytes: u8) {
     buf.extend_from_slice(&bytes[..nbytes as usize]);
 }
 
+fn metadata_layout(field_count: usize, name_bytes: usize) -> Option<(u8, usize)> {
+    u32::try_from(field_count).ok()?;
+    u32::try_from(name_bytes).ok()?;
+    let width = int_size(field_count.max(name_bytes)) as u8;
+    let size = field_count
+        .checked_add(2)?
+        .checked_mul(width as usize)?
+        .checked_add(name_bytes)?
+        .checked_add(1)?;
+    Some((width, size))
+}
+
+/// Returns the serialized metadata size for a field count and total UTF-8 name length.
+///
+/// Returns `None` if the count or name offsets exceed the Variant format's four-byte
+/// limit, or if the encoded size does not fit in a `usize`.
+pub fn metadata_serialized_size(field_count: usize, name_bytes: usize) -> Option<usize> {
+    metadata_layout(field_count, name_bytes).map(|(_, size)| size)
+}
+
+fn write_metadata_header<'a>(
+    buffer: &mut Vec<u8>,
+    field_count: usize,
+    field_names: impl Iterator<Item = &'a str>,
+    layout: (u8, usize),
+    is_sorted: bool,
+) {
+    let (width, size) = layout;
+    buffer.reserve(size);
+    buffer.push(VARIANT_SPEC_VERSION | ((is_sorted as u8) << 4) | ((width - 1) << 6));
+    write_offset(buffer, field_count, width);
+    let mut offset = 0;
+    for name in field_names {
+        write_offset(buffer, offset, width);
+        offset += name.len();
+    }
+    write_offset(buffer, offset, width);
+}
+
+/// Appends a metadata builder's current dictionary without changing its fields or IDs.
+///
+/// Field names retain their existing ID order, including duplicate names. Returns an
+/// error if the dictionary exceeds the Variant format's size limits or the output
+/// buffer would be too large. Errors leave the output buffer unchanged. Encoded
+/// offsets are relative to the appended dictionary, not the existing buffer.
+pub fn serialize_metadata(
+    metadata: &dyn MetadataBuilder,
+    buffer: &mut Vec<u8>,
+) -> Result<(), ArrowError> {
+    let field_count = metadata.num_field_names();
+    let too_large = || {
+        ArrowError::InvalidArgumentError("Variant metadata exceeds its maximum encoded size".into())
+    };
+    metadata_layout(field_count, 0).ok_or_else(too_large)?;
+    let names = (0..field_count).map(|id| metadata.field_name(id));
+    let mut name_bytes = 0usize;
+    let mut previous = None;
+    let mut is_sorted = field_count != 0;
+    for name in names.clone() {
+        name_bytes = name_bytes.checked_add(name.len()).ok_or_else(too_large)?;
+        if let Some(previous) = previous {
+            is_sorted &= previous < name;
+        }
+        previous = Some(name);
+    }
+    let layout = metadata_layout(field_count, name_bytes).ok_or_else(too_large)?;
+    buffer
+        .len()
+        .checked_add(layout.1)
+        .filter(|size| isize::try_from(*size).is_ok())
+        .ok_or_else(too_large)?;
+    write_metadata_header(buffer, field_count, names.clone(), layout, is_sorted);
+    for name in names {
+        buffer.extend_from_slice(name.as_bytes());
+    }
+    Ok(())
+}
+
 /// A trait for building variant metadata dictionaries, to be used in conjunction with a
 /// [`ValueBuilder`]. The trait provides methods for managing field names and their IDs, as well as
 /// rolling back a failed builder operation that might have created new field ids.
@@ -272,34 +350,18 @@ impl WritableMetadataBuilder {
         let is_sorted = std::mem::take(&mut self.is_sorted);
         let field_names = std::mem::take(&mut self.field_names);
 
-        // Determine appropriate offset size based on the larger of dict size or total string size
-        let max_offset = std::cmp::max(total_dict_size, nkeys);
-        let offset_size = int_size(max_offset) as u8;
-
-        let offset_start = 1 + offset_size as usize;
-        let string_start = offset_start + (nkeys + 1) * offset_size as usize;
-        let metadata_size = string_start + total_dict_size;
-
-        metadata_buffer.reserve(metadata_size);
-
-        // Write header: version=1, field names are sorted, with calculated offset_size
-        metadata_buffer
-            .push(VARIANT_SPEC_VERSION | ((is_sorted as u8) << 4) | ((offset_size - 1) << 6));
-
-        // Write dictionary size
-        write_offset(metadata_buffer, nkeys, offset_size);
-
-        // Write offsets
-        let mut cur_offset = 0;
-        for key in field_names.keys() {
-            write_offset(metadata_buffer, cur_offset, offset_size);
-            cur_offset += key.len();
-        }
-        // Write final offset
-        write_offset(metadata_buffer, cur_offset, offset_size);
+        let layout = metadata_layout(nkeys, total_dict_size)
+            .expect("Variant metadata exceeds its maximum encoded size");
+        write_metadata_header(
+            metadata_buffer,
+            nkeys,
+            field_names.keys().map(String::as_str),
+            layout,
+            is_sorted,
+        );
 
         // Write string data
-        for (key, ()) in field_names {
+        for key in field_names.into_keys() {
             metadata_buffer.extend_from_slice(key.as_bytes());
         }
 
@@ -336,6 +398,7 @@ impl<S: AsRef<str>> Extend<S> for WritableMetadataBuilder {
 
 #[cfg(test)]
 mod test {
+    use super::{metadata_serialized_size, serialize_metadata};
     use crate::{
         ParentState, ValueBuilder, VariantMetadata,
         builder::{
@@ -343,6 +406,93 @@ mod test {
             object::ObjectBuilder,
         },
     };
+    use arrow_schema::ArrowError;
+
+    #[test]
+    fn test_metadata_serialized_size() {
+        let dictionaries = [
+            vec![],
+            vec![String::new()],
+            vec!["a".repeat(255)],
+            vec!["챕".repeat(128)],
+            vec!["a".repeat(65535)],
+            vec!["a".repeat(65536)],
+            (0..255).map(|i| format!("k{i:03}")).collect(),
+            (0..256).map(|i| format!("k{i:03}")).collect(),
+        ];
+        for names in dictionaries {
+            let size = metadata_serialized_size(names.len(), names.iter().map(String::len).sum());
+            let mut builder = WritableMetadataBuilder::from_iter(names);
+            let mut snapshot = Vec::new();
+            serialize_metadata(&builder, &mut snapshot).unwrap();
+            assert_eq!(size, Some(snapshot.len()));
+            assert_eq!(size, Some(builder.finish()));
+            assert_eq!(builder.into_inner(), snapshot);
+        }
+        assert_eq!(metadata_serialized_size(0, 0), Some(3));
+        assert_eq!(metadata_serialized_size(usize::MAX, 0), None);
+        assert_eq!(metadata_serialized_size(0, usize::MAX), None);
+    }
+
+    #[test]
+    fn test_serialize_metadata_preserves_builder_and_ids() {
+        for names in [["a", "z"], ["z", "a"]] {
+            let mut builder = WritableMetadataBuilder::from_iter(["previous"]);
+            let start = builder.finish();
+            builder.extend(names);
+            let mut buffer = vec![42, 43];
+            serialize_metadata(&builder, &mut buffer).unwrap();
+            assert_eq!(&buffer[..2], &[42, 43]);
+            let snapshot = &buffer[2..];
+            let metadata = VariantMetadata::try_new(snapshot).unwrap();
+            assert_eq!(metadata.iter().collect::<Vec<_>>(), names);
+            assert_eq!(metadata.is_sorted(), names[0] < names[1]);
+            assert_eq!(builder.offset(), start);
+            assert_eq!(builder.num_field_names(), 2);
+            assert_eq!(builder.upsert_field_name(names[0]), 0);
+            assert_eq!(builder.upsert_field_name(names[1]), 1);
+            let end = builder.finish();
+            assert_eq!(&builder.metadata_buffer[start..end], snapshot);
+        }
+
+        // A borrowed dictionary can contain repeated names with different IDs.
+        let bytes = [1, 3, 0, 1, 2, 3, b'a', b'b', b'a'];
+        let metadata = VariantMetadata::try_new(&bytes).unwrap();
+        let borrowed = ReadOnlyMetadataBuilder::new(&metadata);
+        let mut buffer = Vec::new();
+        serialize_metadata(&borrowed, &mut buffer).unwrap();
+        assert_eq!(buffer, bytes);
+    }
+
+    #[test]
+    fn test_serialize_metadata_error_preserves_buffer() {
+        // Exercise an unrepresentable field count without allocating that dictionary.
+        #[derive(Debug)]
+        struct TooManyFields;
+        impl MetadataBuilder for TooManyFields {
+            fn try_upsert_field_name(&mut self, _: &str) -> Result<u32, ArrowError> {
+                unreachable!()
+            }
+            fn field_name(&self, _: usize) -> &str {
+                unreachable!()
+            }
+            fn num_field_names(&self) -> usize {
+                usize::MAX
+            }
+            fn truncate_field_names(&mut self, _: usize) {
+                unreachable!()
+            }
+            fn finish(&mut self) -> usize {
+                unreachable!()
+            }
+        }
+        let mut buffer = vec![42, 43];
+        let error = serialize_metadata(&TooManyFields, &mut buffer).unwrap_err();
+        assert!(
+            matches!(error, ArrowError::InvalidArgumentError(message) if message == "Variant metadata exceeds its maximum encoded size")
+        );
+        assert_eq!(buffer, [42, 43]);
+    }
 
     #[test]
     fn test_metadata_builder_upsert_field_name() {

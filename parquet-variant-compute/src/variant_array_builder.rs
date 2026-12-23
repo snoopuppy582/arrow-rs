@@ -10,11 +10,12 @@ use arrow::array::{ArrayRef, BinaryViewArray, NullBufferBuilder, StructArray};
 use arrow::buffer::Buffer;
 use arrow_schema::{ArrowError, DataType, Field, Fields};
 use parquet_variant::{
-    BuilderSpecificState, ListBuilder, MetadataBuilder, ObjectBuilder, Variant, VariantBuilderExt,
-    VariantMetadata,
+    BuilderSpecificState, EMPTY_VARIANT_METADATA_BYTES, ListBuilder, MetadataBuilder,
+    ObjectBuilder, Variant, VariantBuilder, VariantBuilderExt, VariantMetadata,
 };
 use parquet_variant::{
     ParentState, ReadOnlyMetadataBuilder, ValueBuilder, WritableMetadataBuilder,
+    metadata_serialized_size, serialize_metadata,
 };
 use std::sync::Arc;
 
@@ -85,8 +86,7 @@ pub struct VariantArrayBuilder {
     nulls: NullBufferBuilder,
     /// builder for all the metadata
     metadata_builder: WritableMetadataBuilder,
-    /// ending offset for each serialized metadata dictionary in the buffer
-    metadata_offsets: Vec<usize>,
+    metadata: ArrayMetadata,
     /// builder for values
     value_builder: ValueBuilder,
     /// ending offset for each serialized variant value in the buffer
@@ -98,16 +98,129 @@ pub struct VariantArrayBuilder {
     fields: Fields,
 }
 
+#[derive(Debug)]
+enum ArrayMetadata {
+    RowLocal(Vec<usize>),
+    Shared(Box<SharedMetadata>),
+}
+
+#[derive(Debug)]
+struct SharedMetadata {
+    max_bytes: usize,
+    field_count: usize,
+    name_bytes: usize,
+    // None refers to the dictionary finalized at build; Some is row-local metadata.
+    ranges: Vec<Option<(usize, usize)>>,
+    metadata: Vec<u8>,
+}
+
+impl SharedMetadata {
+    fn finish_row(
+        &mut self,
+        metadata_builder: &mut dyn MetadataBuilder,
+        value_builder: &mut ValueBuilder,
+        previous_offset: usize,
+    ) -> usize {
+        let field_count = metadata_builder.num_field_names();
+        let name_bytes = (self.field_count..field_count).try_fold(self.name_bytes, |size, id| {
+            size.checked_add(metadata_builder.field_name(id).len())
+        });
+        let name_bytes = name_bytes.filter(|bytes| {
+            metadata_serialized_size(field_count, *bytes).is_some_and(|size| size <= self.max_bytes)
+        });
+
+        if let Some(name_bytes) = name_bytes {
+            self.field_count = field_count;
+            self.name_bytes = name_bytes;
+            self.ranges.push(None);
+        } else {
+            // The row already uses shared IDs. Decode against the same dictionary
+            // and use the existing builder to give the fallback row its own IDs.
+            let mut dictionary = Vec::new();
+            serialize_metadata(metadata_builder, &mut dictionary)
+                .expect("Variant metadata exceeds its maximum encoded size");
+            let mut values = std::mem::take(value_builder).into_inner();
+            // Both byte slices were produced by the existing Variant builders.
+            let row = Variant::new(&dictionary, &values[previous_offset..]);
+            let mut fallback = VariantBuilder::new();
+            fallback.append_value(row);
+            let (metadata, value) = fallback.finish();
+
+            values.truncate(previous_offset);
+            values.extend_from_slice(&value);
+            *value_builder = ValueBuilder::from(values);
+            let start = self.metadata.len();
+            self.metadata.extend_from_slice(&metadata);
+            self.ranges.push(Some((start, self.metadata.len())));
+            metadata_builder.truncate_field_names(self.field_count);
+        }
+        value_builder.offset()
+    }
+
+    fn build_metadata(mut self, builder: WritableMetadataBuilder) -> BinaryViewArray {
+        let shared_start = self.metadata.len();
+        if self.ranges.iter().any(Option::is_none) {
+            serialize_metadata(&builder, &mut self.metadata)
+                .expect("Variant metadata exceeds its maximum encoded size");
+        }
+        assert!(self.metadata.len() < u32::MAX as usize);
+        let buffer = Buffer::from(self.metadata);
+        let shared_view = make_view(&buffer[shared_start..], 0, shared_start as u32);
+        let views = self
+            .ranges
+            .into_iter()
+            .map(|range| match range {
+                None => shared_view,
+                Some((start, end)) => make_view(&buffer[start..end], 0, start as u32),
+            })
+            .collect::<Vec<_>>();
+        BinaryViewArray::new(views.into(), vec![buffer], None)
+    }
+}
+
 impl VariantArrayBuilder {
     pub fn new(row_capacity: usize) -> Self {
+        Self::with_metadata(
+            row_capacity,
+            ArrayMetadata::RowLocal(Vec::with_capacity(row_capacity)),
+        )
+    }
+
+    /// Creates a builder that shares metadata between rows up to a serialized byte limit.
+    ///
+    /// Completed rows share the union of their field names while that dictionary fits
+    /// within `max_dictionary_bytes`. A row that would exceed the limit is re-encoded
+    /// with its own dictionary; later rows can continue using the shared dictionary.
+    /// The limit does not bound row-local dictionaries, values, hash-table capacity or
+    /// temporary allocations.
+    /// Limits below three bytes disable sharing, including for an empty dictionary.
+    ///
+    /// Sharing can increase field-ID widths and is intended for rows with mostly the
+    /// same field names. Use [`Self::new`] when rows frequently introduce unrelated names.
+    pub fn new_with_shared_metadata(row_capacity: usize, max_dictionary_bytes: usize) -> Self {
+        if max_dictionary_bytes < EMPTY_VARIANT_METADATA_BYTES.len() {
+            return Self::new(row_capacity);
+        }
+        Self::with_metadata(
+            row_capacity,
+            ArrayMetadata::Shared(Box::new(SharedMetadata {
+                max_bytes: max_dictionary_bytes,
+                field_count: 0,
+                name_bytes: 0,
+                ranges: Vec::with_capacity(row_capacity),
+                metadata: Vec::new(),
+            })),
+        )
+    }
+
+    fn with_metadata(row_capacity: usize, metadata: ArrayMetadata) -> Self {
         // The subfields are expected to be non-nullable according to the parquet variant spec.
         let metadata_field = Field::new("metadata", DataType::BinaryView, false);
         let value_field = Field::new("value", DataType::BinaryView, false);
-
         Self {
             nulls: NullBufferBuilder::new(row_capacity),
             metadata_builder: WritableMetadataBuilder::default(),
-            metadata_offsets: Vec::with_capacity(row_capacity),
+            metadata,
             value_builder: ValueBuilder::new(),
             value_offsets: Vec::with_capacity(row_capacity),
             fields: Fields::from(vec![metadata_field, value_field]),
@@ -119,17 +232,19 @@ impl VariantArrayBuilder {
         let Self {
             mut nulls,
             metadata_builder,
-            metadata_offsets,
+            metadata,
             value_builder,
             value_offsets,
             fields,
         } = self;
 
-        let metadata_buffer = metadata_builder.into_inner();
-        let metadata_array = binary_view_array_from_buffers(metadata_buffer, metadata_offsets);
-
-        let value_buffer = value_builder.into_inner();
-        let value_array = binary_view_array_from_buffers(value_buffer, value_offsets);
+        let metadata_array = match metadata {
+            ArrayMetadata::RowLocal(offsets) => {
+                binary_view_array_from_buffers(metadata_builder.into_inner(), offsets)
+            }
+            ArrayMetadata::Shared(shared) => (*shared).build_metadata(metadata_builder),
+        };
+        let value_array = binary_view_array_from_buffers(value_builder.into_inner(), value_offsets);
 
         // The build the final struct array
         let inner = StructArray::new(
@@ -147,22 +262,24 @@ impl VariantArrayBuilder {
 
     /// Appends a null row to the builder.
     pub fn append_null(&mut self) {
-        self.nulls.append_null();
-        // The subfields are expected to be non-nullable according to the parquet variant spec.
-        self.metadata_offsets.push(self.metadata_builder.offset());
-        self.value_offsets.push(self.value_builder.offset());
+        self.append_nulls(1);
     }
 
     /// Appends `n` null rows to the builder.
     pub fn append_nulls(&mut self, n: usize) {
         self.nulls.append_n_nulls(n);
         // The subfields are expected to be non-nullable according to the parquet variant spec.
-        let metadata_offset = self.metadata_builder.offset();
-        let value_offset = self.value_builder.offset();
-        self.metadata_offsets
-            .extend(std::iter::repeat_n(metadata_offset, n));
+        match &mut self.metadata {
+            ArrayMetadata::RowLocal(offsets) => {
+                let metadata_offset = self.metadata_builder.offset();
+                offsets.extend(std::iter::repeat_n(metadata_offset, n));
+            }
+            ArrayMetadata::Shared(shared) => {
+                shared.ranges.extend(std::iter::repeat_n(Some((0, 0)), n));
+            }
+        }
         self.value_offsets
-            .extend(std::iter::repeat_n(value_offset, n));
+            .extend(std::iter::repeat_n(self.value_builder.offset(), n));
     }
 
     /// Append the [`Variant`] to the builder as the next row
@@ -173,7 +290,7 @@ impl VariantArrayBuilder {
     /// Creates a builder-specific parent state
     fn parent_state(&mut self) -> ParentState<'_, ArrayBuilderState<'_>> {
         let state = ArrayBuilderState {
-            metadata_offsets: &mut self.metadata_offsets,
+            metadata: &mut self.metadata,
             value_offsets: &mut self.value_offsets,
             nulls: &mut self.nulls,
         };
@@ -197,7 +314,7 @@ impl<'m, 'v> Extend<Option<Variant<'m, 'v>>> for VariantArrayBuilder {
 /// [`VariantBuilderExt`] for details.
 #[derive(Debug)]
 pub struct ArrayBuilderState<'a> {
-    metadata_offsets: &'a mut Vec<usize>,
+    metadata: &'a mut ArrayMetadata,
     value_offsets: &'a mut Vec<usize>,
     nulls: &'a mut NullBufferBuilder,
 }
@@ -209,8 +326,18 @@ impl BuilderSpecificState for ArrayBuilderState<'_> {
         metadata_builder: &mut dyn MetadataBuilder,
         value_builder: &mut ValueBuilder,
     ) {
-        self.metadata_offsets.push(metadata_builder.finish());
-        self.value_offsets.push(value_builder.offset());
+        let value_offset = match &mut *self.metadata {
+            ArrayMetadata::RowLocal(offsets) => {
+                offsets.push(metadata_builder.finish());
+                value_builder.offset()
+            }
+            ArrayMetadata::Shared(shared) => shared.finish_row(
+                metadata_builder,
+                value_builder,
+                self.value_offsets.last().copied().unwrap_or(0),
+            ),
+        };
+        self.value_offsets.push(value_offset);
         self.nulls.append_non_null();
     }
 }
@@ -477,7 +604,215 @@ fn binary_view_array_from_buffers(buffer: Vec<u8>, offsets: Vec<usize>) -> Binar
 mod test {
     use super::*;
     use arrow::array::Array;
-    use parquet_variant::{ShortString, Variant};
+    use parquet_variant::{ShortString, Variant, VariantMetadata};
+    use parquet_variant_json::{VariantToJson, append_json};
+    use serde_json::{Value, json};
+
+    fn build_json(docs: &[Value], cap: Option<usize>) -> VariantArray {
+        let mut builder = match cap {
+            None => VariantArrayBuilder::new(docs.len()),
+            Some(cap) => VariantArrayBuilder::new_with_shared_metadata(docs.len(), cap),
+        };
+        for doc in docs {
+            append_json(doc, &mut builder).unwrap();
+        }
+        builder.build()
+    }
+
+    fn metadata(array: &VariantArray) -> &BinaryViewArray {
+        array.metadata_column().as_any().downcast_ref().unwrap()
+    }
+
+    fn check_rows(array: &VariantArray, expected: &[Option<Value>]) {
+        array.inner().to_data().validate_full().unwrap();
+        assert_eq!(array.len(), expected.len());
+        assert_eq!(array.metadata_column().null_count(), 0);
+        assert_eq!(array.value_column().null_count(), 0);
+        for (i, expected) in expected.iter().enumerate() {
+            assert_eq!(array.is_null(i), expected.is_none());
+            if let Some(expected) = expected {
+                assert_eq!(&array.value(i).to_json_value().unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_shared_metadata_json_outlier() {
+        let docs = [
+            json!({"common_key": "common_key"}),
+            json!({"common_key": 2}),
+            json!({"outlier": [{"nested": 3}], "common_key": "outlier"}),
+            json!({"common_key": 4}),
+        ];
+        let ordinary = build_json(&docs, None);
+        let cap = metadata(&ordinary).value(0).len();
+        let shared = build_json(&docs, Some(cap));
+        check_rows(&shared, &docs.map(Some));
+        let column = metadata(&shared);
+        assert_eq!(column.value(0).len(), cap);
+        assert_eq!(column.views()[0], column.views()[1]);
+        assert_eq!(column.views()[0], column.views()[3]);
+        assert_eq!(column.value(2), metadata(&ordinary).value(2));
+        assert_eq!(column.data_buffers()[0].len(), cap + column.value(2).len());
+    }
+
+    #[test]
+    fn test_shared_metadata_small_cap() {
+        let docs = [json!({}), json!({}), json!({"a": 1})];
+        for cap in [0, 2, 3, usize::MAX] {
+            let array = build_json(&docs, Some(cap));
+            check_rows(&array, &docs.clone().map(Some));
+            let stored: usize = metadata(&array)
+                .data_buffers()
+                .iter()
+                .map(|b| b.len())
+                .sum();
+            if cap < 3 {
+                assert_eq!(stored, 11);
+            } else if cap == 3 {
+                assert_eq!(stored, 8);
+                assert_eq!(metadata(&array).value(0), EMPTY_VARIANT_METADATA_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn test_shared_metadata_exact_cap() {
+        let docs = [json!({"a": 1}), json!({"b": 2}), json!({"a": 3})];
+        let exact = build_json(&docs, Some(7));
+        let below = build_json(&docs, Some(6));
+        check_rows(&exact, &docs.clone().map(Some));
+        check_rows(&below, &docs.map(Some));
+        assert_eq!(metadata(&exact).value(0), metadata(&exact).value(1));
+        assert_ne!(metadata(&below).value(0), metadata(&below).value(1));
+    }
+
+    #[test]
+    fn test_shared_metadata_field_id_width() {
+        let names: serde_json::Map<_, _> =
+            (0..256).map(|i| (format!("k{i:03}"), json!(i))).collect();
+        let docs = [
+            Value::Object(names),
+            json!({"k256": 256}),
+            json!({"k000": 0}),
+        ];
+        let cap = metadata_serialized_size(257, 257 * 4).unwrap();
+        let array = build_json(&docs, Some(cap));
+        check_rows(&array, &docs.map(Some));
+        assert_eq!(
+            VariantMetadata::try_new(metadata(&array).value(0))
+                .unwrap()
+                .len(),
+            257
+        );
+    }
+
+    #[test]
+    fn test_shared_metadata_cancelled_object() {
+        let mut builder = VariantArrayBuilder::new_with_shared_metadata(2, 14);
+        builder
+            .try_new_object()
+            .unwrap()
+            .with_field("shared_key", 1)
+            .finish();
+        {
+            let mut object = builder.try_new_object().unwrap();
+            object.insert("discarded", 2);
+        }
+        builder
+            .try_new_object()
+            .unwrap()
+            .with_field("shared_key", 3)
+            .finish();
+        let array = builder.build();
+        check_rows(
+            &array,
+            &[
+                Some(json!({"shared_key": 1})),
+                Some(json!({"shared_key": 3})),
+            ],
+        );
+        assert_eq!(metadata(&array).data_buffers()[0].len(), 14);
+    }
+
+    #[test]
+    fn test_shared_metadata_failed_object() {
+        let mut builder = VariantArrayBuilder::new_with_shared_metadata(2, 14);
+        builder
+            .try_new_object()
+            .unwrap()
+            .with_field("shared_key", 1)
+            .finish();
+        {
+            let mut object = builder
+                .try_new_object()
+                .unwrap()
+                .with_validate_unique_fields(true);
+            object.try_insert("discarded", 2).unwrap();
+            let error = object.try_insert("discarded", 3).unwrap_err();
+            assert!(
+                matches!(error, ArrowError::InvalidArgumentError(message) if message == "Duplicate field name: discarded")
+            );
+        }
+        builder
+            .try_new_object()
+            .unwrap()
+            .with_field("shared_key", 4)
+            .finish();
+        let array = builder.build();
+        check_rows(
+            &array,
+            &[
+                Some(json!({"shared_key": 1})),
+                Some(json!({"shared_key": 4})),
+            ],
+        );
+        assert_eq!(metadata(&array).data_buffers()[0].len(), 14);
+    }
+
+    #[test]
+    fn test_shared_metadata_null_offsets_after_outlier() {
+        let mut builder = VariantArrayBuilder::new_with_shared_metadata(7, 5);
+        builder
+            .try_new_object()
+            .unwrap()
+            .with_field("a", 1)
+            .finish();
+        builder.append_null();
+        builder
+            .try_new_object()
+            .unwrap()
+            .with_field("outlier", 2)
+            .finish();
+        builder.append_nulls(2);
+        builder
+            .try_new_object()
+            .unwrap()
+            .with_field("a", 3)
+            .finish();
+        builder.append_variant(Variant::Null);
+        check_rows(
+            &builder.build(),
+            &[
+                Some(json!({"a": 1})),
+                None,
+                Some(json!({"outlier": 2})),
+                None,
+                None,
+                Some(json!({"a": 3})),
+                Some(json!(null)),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_shared_metadata_empty_and_null_arrays() {
+        for rows in [0, 3] {
+            let mut builder = VariantArrayBuilder::new_with_shared_metadata(rows, 5);
+            builder.append_nulls(rows);
+            check_rows(&builder.build(), &vec![None; rows]);
+        }
+    }
 
     /// Test that both the metadata and value buffers are non nullable
     #[test]

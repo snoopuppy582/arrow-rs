@@ -95,6 +95,12 @@ fn empty_builder_error() -> ArrowError {
 #[derive(Debug, Default)]
 pub struct ValueBuilder(Vec<u8>);
 
+impl From<Vec<u8>> for ValueBuilder {
+    fn from(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+}
+
 impl ValueBuilder {
     /// Construct a ValueBuffer that will write to a new underlying `Vec`
     pub fn new() -> Self {
