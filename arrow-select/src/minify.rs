@@ -111,6 +111,18 @@ pub fn minify(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     Ok(minified)
 }
 
+/// Applies [`minify`] to each column, preserving the schema and row count.
+///
+/// Columns over the same rows of the same buffers share one minified column.
+pub fn minify_record_batch(batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
+    let columns = map_distinct_columns(batch.columns(), minify)?;
+    // A valid batch may have different nested field names in its schema and arrays.
+    let options = RecordBatchOptions::new()
+        .with_match_field_names(false)
+        .with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(batch.schema(), columns, &options)
+}
+
 fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     downcast_primitive_array! {
         array => Ok(Arc::new(minify_primitive(array))),
@@ -212,7 +224,7 @@ fn minify_inner(array: &dyn Array) -> Result<ArrayRef, ArrowError> {
     }
 }
 
-/// Applies `f` to each column of a struct. Columns over the same rows of the
+/// Applies `f` to each distinct column. Columns over the same rows of the
 /// same buffers share one result.
 fn map_distinct_columns(
     columns: &[ArrayRef],
@@ -1274,7 +1286,7 @@ mod tests {
     use arrow_array::types::{Int8Type, IntervalMonthDayNanoType};
     use arrow_buffer::IntervalMonthDayNano;
     use arrow_data::ArrayData;
-    use arrow_schema::{Field, Fields, IntervalUnit, TimeUnit, UnionFields};
+    use arrow_schema::{Field, Fields, IntervalUnit, Schema, TimeUnit, UnionFields};
     use std::collections::HashSet;
 
     const N: usize = 200;
@@ -1720,6 +1732,52 @@ mod tests {
         let minified = minify(array.as_ref()).unwrap();
         assert_eq!(minified.to_data(), array.to_data());
         assert_eq!(buffer_lens(&minified), [n as usize]);
+    }
+
+    #[test]
+    fn test_minify_record_batch() {
+        let views = string_views();
+        let batch =
+            RecordBatch::try_from_iter([("id", int32s()), ("a", Arc::clone(&views)), ("b", views)])
+                .unwrap()
+                .slice(2, 3);
+
+        let minified = minify_record_batch(&batch).unwrap();
+        assert_eq!(minified, batch);
+        assert!(Arc::ptr_eq(minified.schema_ref(), batch.schema_ref()));
+        for (before, after) in batch.columns().iter().zip(minified.columns()) {
+            assert!(allocated(&after.to_data()) < allocated(&before.to_data()));
+        }
+        assert!(Arc::ptr_eq(minified.column(1), minified.column(2)));
+    }
+
+    #[test]
+    fn test_minify_record_batch_no_columns() {
+        let options = RecordBatchOptions::new().with_row_count(Some(7));
+        let batch =
+            RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options).unwrap();
+
+        let minified = minify_record_batch(&batch).unwrap();
+        assert_eq!(minified.num_rows(), 7);
+        assert_eq!(minified.num_columns(), 0);
+    }
+
+    #[test]
+    fn test_minify_record_batch_field_names() {
+        let schema = Arc::new(Schema::new(vec![Field::new_struct(
+            "outer",
+            vec![Field::new("schema_name", DataType::Int32, true)],
+            false,
+        )]));
+        let column = StructArray::from(vec![(
+            Arc::new(Field::new("array_name", DataType::Int32, true)),
+            int32s(),
+        )]);
+        let options = RecordBatchOptions::new().with_match_field_names(false);
+        let batch =
+            RecordBatch::try_new_with_options(schema, vec![Arc::new(column)], &options).unwrap();
+
+        assert_eq!(minify_record_batch(&batch).unwrap(), batch);
     }
 
     #[test]
